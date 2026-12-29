@@ -1,0 +1,109 @@
+// The firehose: a durable stream of blocks for programs outside the node.
+//
+// Entries are appended to a local durable log (own fsync, crash-safe
+// framing) once per applied block, and external consumers tail them
+// over this gRPC stream, resuming by `seq`. The full format + cursor
+// protocol contract is documented in docs/firehose.md. Wire
+// stability: additive fields only; any breaking change bumps the
+// on-disk segment magic AND this package name.
+
+syntax = "proto3";
+
+package tronfirehose;
+
+service Firehose {
+  // Tail the log from a cursor: replays history from `from_seq`
+  // (or the oldest retained entry when `from_seq` is older than
+  // retention — detect via the first entry's seq), then follows
+  // live. Resume by passing 1 + the last seq you durably applied.
+  rpc Tail(TailRequest) returns (stream Entry);
+}
+
+message TailRequest {
+  uint64 from_seq = 1;
+  // Inclusive block-height replay, mutually exclusive with nonzero from_seq.
+  // Resolve to the first retained APPLY at this height, then replay and follow.
+  // Resume from a finalized indexed ACK + 1; no global cursor is changed.
+  optional int64 from_height = 2;
+}
+
+message Entry {
+  // Monotonic, contiguous log sequence — the cursor.
+  uint64 seq = 1;
+  oneof event {
+    BlockApplied apply = 2;
+    // The chain unwound (reorg, or node crash-recovery): drop
+    // everything you derived from blocks with height > to_height,
+    // then keep consuming — re-applied blocks follow as ordinary
+    // BlockApplied entries.
+    Unwind unwind = 3;
+  }
+}
+
+message BlockApplied {
+  int64 height = 1;
+  bytes block_id = 2;   // 32 bytes
+  bytes parent_id = 3;  // 32 bytes
+  int64 timestamp_ms = 4;
+  bytes witness = 5;    // 21-byte producer address
+  // The PBFT/DPoS-solidified height as of this entry — consumers that
+  // cannot tolerate unwinds should only act on heights <= this.
+  int64 solidified_height = 6;
+  // True when the node had no transaction-info for this block (a
+  // backfill gap): `logs` and `internal_txs` below are absent even
+  // though the block may have had VM activity.
+  bool txinfo_missing = 7;
+  repeated Tx txs = 8;
+  // Native liquid TRX only, in sun, after ALL committed block effects.
+  // Unique addresses in byte order; net-zero changes are omitted.
+  repeated TrxBalanceChange trx_balance_changes = 9;
+  // False for legacy entries / unavailable capture. Empty + true means no
+  // native balance changes; empty + false must NEVER be treated that way.
+  bool trx_balances_complete = 10;
+  // True when every transaction below carries its `fee`. False for entries
+  // captured before the field existed or without transaction-info: a zero
+  // `fee` must then NEVER be read as "no fee was charged".
+  bool tx_fees_complete = 11;
+}
+
+message TrxBalanceChange {
+  bytes address = 1;        // 21 bytes, 0x41 prefix
+  // Raw signed Account.balance values; canonical negative accounts exist.
+  int64 balance_before = 2; // parent state
+  int64 balance_after = 3;  // final committed block state
+}
+
+message Unwind {
+  int64 to_height = 1;
+}
+
+message Tx {
+  bytes txid = 1;            // 32 bytes
+  int32 contract_type = 2;   // protocol.Transaction.Contract.ContractType
+  bool success = 3;          // contractRet == SUCCESS
+  bytes from = 4;            // 21-byte owner (empty for fully-shielded)
+  bytes to = 5;              // 21-byte counterparty, when the type has one
+  int64 amount = 6;          // sun / TRC10 units, per contract type
+  string asset = 7;          // TRC10 asset id; empty for TRX / non-asset
+  bytes vm_contract = 8;     // called/created contract for VM txs
+  repeated Log logs = 9;             // committed VM logs (empty if reverted)
+  repeated InternalTx internal_txs = 10;
+  // Everything the sender was charged for this transaction, in sun
+  // (TransactionInfo.fee). Reverted transactions carry theirs too.
+  // Meaningful only under BlockApplied.tx_fees_complete.
+  int64 fee = 11;
+}
+
+message Log {
+  bytes address = 1;          // 20-byte VM-form contract address
+  repeated bytes topics = 2;  // 32 bytes each
+  bytes data = 3;
+}
+
+message InternalTx {
+  bytes caller = 1;       // 21 bytes
+  bytes transfer_to = 2;  // 21 bytes
+  int64 call_value = 3;   // sun
+  string token_id = 4;    // TRC10 id for in-VM token moves
+  bool rejected = 5;      // frame (or ancestor) reverted
+}

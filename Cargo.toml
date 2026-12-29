@@ -1,0 +1,176 @@
+[workspace]
+exclude = ["vendor/tidesdb"]
+resolver = "2"
+members = [
+    "crates/critical-notify",
+    # The outbound link of a node behind NAT; also built into readers outside this workspace.
+    "crates/uplink",
+    # Mutual TLS by exchanged certificates, shared with programs outside this workspace.
+    "crates/pinned-tls",
+    "crates/tron-crypto",
+    "crates/tron-proto",
+    "crates/tron-types",
+    "crates/tron-chainbase",
+    "crates/tron-net",
+    "crates/tron-replay",
+    "crates/tron-actuator",
+    "crates/tron-executor",
+    "crates/tron-consensus",
+    "crates/tron-rpc",
+    "crates/tron-grpc",
+    "crates/tron-tvm",
+    "crates/tron-node",
+    "crates/tron-mempool",
+    "crates/tron-index",
+    # Fork simulation: a never-committed overlay over the state at a height or
+    # the live one; the engine only, wired into the RPC surface by tron-rpc.
+    "crates/tron-sim",
+    "crates/tron-firehose-postgres",
+    "crates/tron-firehose-nats",
+    "crates/tron-firehose-clickhouse",
+    "crates/tron-state-diff",
+    "crates/tron-wallet",
+    "crates/tron-eventer",
+    "crates/tron-eventer-kafka",
+    # Standalone LevelDB→RocksDB snapshot converter. Kept a SEPARATE crate
+    # from tron-node so its LevelDB reader dependency never leaks into the
+    # node binary.
+    "crates/tron-snapshot-convert",
+    # Vendored forks of two revm component crates — needed so we can:
+    #  * extend `CallInputs` with the TRC-10 transfer fields
+    #    (`tron_token_id`, `tron_token_value`)
+    #  * add the five TRON-extended opcodes (0xd0..0xd4) without
+    #    re-implementing CALL's gas/access-list/journal logic.
+    # All other revm crates stay on crates.io.
+    "crates/revm-interpreter",
+    "crates/revm-handler",
+    "crates/revm-context-interface",
+    "crates/revm-context",
+]
+
+# Patching at the workspace root redirects every downstream use to the
+# vendored forks.
+[patch.crates-io]
+revm-interpreter = { path = "crates/revm-interpreter" }
+revm-handler = { path = "crates/revm-handler" }
+revm-context-interface = { path = "crates/revm-context-interface" }
+revm-context = { path = "crates/revm-context" }
+
+[workspace.package]
+# Single source of truth for every tron-* crate; the four vendored revm-*
+# forks keep their upstream versions so they stay legible against the crates
+# they were forked from.
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.91"
+license = "LGPL-3.0-or-later"
+repository = "https://github.com/teptron/node"
+# None of these crates are meant for crates.io — they're an internal workspace
+# (and the four `revm-*` entries are forks that would collide with upstream).
+# `publish = false` is a hard guard against an accidental `cargo publish`.
+publish = false
+
+[workspace.dependencies]
+# Hashing
+sha2 = "0.10"
+sha3 = "0.10"
+ripemd = "0.1"
+# secp256k1 (RustCrypto, pure-Rust)
+k256 = { version = "0.13", features = ["ecdsa", "arithmetic", "expose-field"] }
+ecdsa = { version = "0.16", features = ["signing", "verifying", "rfc6979"] }
+elliptic-curve = "0.13"
+# libsecp256k1 (Bitcoin Core C lib) — used for the hot ECDSA *recovery*
+# path: same secp256k1 math as k256 (identical results) but assembly-
+# optimized, ~5-10x faster. Recovery is ~50% of catch-up apply CPU.
+secp256k1 = { version = "0.29", features = ["recovery"] }
+# SM2 (Chinese national-standard signature curve, pure Rust from
+# RustCrypto org — same maintainers as k256 above). Used for the
+# optional SM2 signing path TRON exposes alongside secp256k1.
+sm2 = { version = "0.13", features = ["arithmetic", "dsa", "std"] }
+# Falcon-512 in its original (round 3) form, PQClean's C code. The Nile test
+# network signs blocks and transactions with it (TIP-899, `FN_DSA_512`).
+pqcrypto-falcon = "0.4"
+pqcrypto-traits = "0.3"
+# Utilities
+hex = "0.4"
+thiserror = "1"
+# Data parallelism — used by the block executor to recover transaction
+# signers (pure, independent per tx) across cores before the serial
+# state-application loop.
+rayon = "1"
+# Testing
+hex-literal = "0.4"
+# Protobuf
+prost = "0.13"
+prost-types = "0.13"
+prost-build = "0.13"
+# gRPC — tonic + tonic-build for service codegen. Uses prost under
+# the hood so the message types stay aligned with the rest of the
+# proto layer.
+tonic = "0.12"
+tonic-build = "0.12"
+# Base58
+bs58 = "0.5"
+# RocksDB.
+# `default-features = false` drops the compression backends we don't use
+# (zlib/bzip2). We keep snappy (java-tron's default — byte-exact snapshot
+# parity), lz4, and zstd: zstd lets the node READ zstd-compressed RocksDB
+# snapshots (e.g. produced by `tron-snapshot-convert --zstd`) while it still
+# WRITES snappy, so consensus/parity is unchanged. We re-add `bindgen-runtime`
+# explicitly: it makes
+# librocksdb-sys's bindgen LOAD libclang dynamically at build time (dlopen,
+# which finds the versioned `libclang.so.NN` every distro ships) instead of
+# statically LINKING `-lclang` (which needs a bare `libclang.so` only the
+# `-devel`/`-dev` packages provide). Without it the build needs the
+# libclang-shim workaround; with it a normal libclang install just works.
+rocksdb = { version = "0.23", default-features = false, features = ["snappy", "lz4", "zstd", "bindgen-runtime"] }
+# Async runtime
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "macros", "time", "sync"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+futures = "0.3"
+bytes = "1"
+# RPC
+axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "json", "query", "ws"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# EVM interpreter — used by tron-tvm as a library (not a maintained fork);
+# TRON-specific bits (precompiles, CALLTOKEN) bolt on via revm's extension
+# points. `default-features = false` strips pieces we don't need
+# (KZG blobs, BLS) and uses a pure-Rust secp256k1.
+revm = { version = "40", default-features = false, features = ["std", "portable", "memory_limit"] }
+# Ethereum-compatible Merkle-Patricia Trie. Used for accountStateRoot
+# computation (TRON inherits MPT semantics from Ethereum).
+eth_trie = "0.6"
+# Zcash Sapling primitives — Pedersen hash, Groth16 verification, key
+# types. Pure Rust, MIT/Apache. Used for TRON's shielded TRC-20
+# precompiles. Default features include `circuit` (proving keys) which
+# we don't need; turn them off to keep build small.
+sapling-crypto = { version = "0.7", default-features = false, features = ["std"] }
+# Structured logging — tracing macros across crates, EnvFilter +
+# fmt subscriber in the binary.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+# Rolling-file log appender (console + daily-rotated file, like java-tron's logback).
+tracing-appender = "0.2"
+# tar + gzip — for the tron-node snapshot import/export subcommands.
+# `tar` reads/writes USTAR-format archives streaming; `flate2` does
+# gzip on top. Both are pure Rust, no system deps.
+tar = "0.4"
+flate2 = "1"
+bls12_381 = "0.8"
+jubjub = "0.10"
+
+# Build-artifact footprint. Cargo's default dev/test debuginfo is FULL DWARF
+# (`debug = 2`), which dominates target/ across the workspace's debug + test
+# binaries (heavy deps: rocksdb, revm, sapling). `line-tables-only` keeps
+# file:line in panic backtraces (what the parity/replay work relies on) while
+# dropping the variable/type debuginfo — roughly halving debug/test artifact
+# size. The test/bench profiles inherit this from dev. Trade-off: a gdb/lldb
+# step-debug session loses local-variable inspection (not used here). Cargo
+# does not garbage-collect target/, so a periodic `cargo clean` is still the
+# way to reclaim space — this just keeps the steady-state much smaller.
+[profile.dev]
+debug = "line-tables-only"
+
+[patch."https://github.com/tidesdb/tidesdb-rs"]
+tidesdb = { path = "vendor/tidesdb" }

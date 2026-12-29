@@ -1,0 +1,190 @@
+name: Release
+
+# Fires when a tag starting with "v" is pushed (e.g. v0.9.0), builds the
+# release bundle for each platform, and attaches them all to one GitHub
+# Release for that tag. Can also be dispatched manually with an existing tag
+# to (re)build its bundles — if the Release already exists, the assets are
+# attached to it in place.
+#
+# The Linux bundles are then repackaged into a multi-arch container image on
+# GHCR (ghcr.io/<owner>/<repository>), tagged with the release tag and,
+# when the tag is the newest version, `latest`.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing v* tag to build and attach assets to'
+        required: true
+
+# The default workflow token is read-only; creating a Release and pushing to
+# GHCR need write.
+permissions:
+  contents: write
+  packages: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  # On a tag push the tag is the pushed ref; on a manual dispatch it comes
+  # from the input (github.ref_name would be the branch dispatched from).
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  release:
+    name: Build and publish release
+    strategy:
+      # One platform failing should not cancel the others' uploads.
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04 links an older glibc than ubuntu-latest (24.04), so the
+          # Linux binaries run on a much wider range of systems.
+          - runner: ubuntu-22.04
+            protoc_platform: linux-x86_64
+            docker_arch: amd64
+          - runner: ubuntu-22.04-arm
+            protoc_platform: linux-aarch_64
+            docker_arch: arm64
+          # Apple Silicon. Compatibility is set by rustc's deployment target,
+          # not the runner's OS version.
+          - runner: macos-15
+            protoc_platform: osx-aarch_64
+            docker_arch: ''
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev llvm-dev
+
+      - name: Install protoc
+        # ubuntu-22.04's apt protoc (3.12) predates stable proto3-optional
+        # support, which the vendored protos rely on; install a current
+        # release explicitly so the build does not depend on the runner's
+        # system protoc.
+        run: |
+          PROTOC_VERSION=28.3
+          curl -fsSL -o /tmp/protoc.zip \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-${{ matrix.protoc_platform }}.zip"
+          sudo unzip -oq /tmp/protoc.zip -d /usr/local 'bin/protoc' 'include/*'
+          sudo chmod +x /usr/local/bin/protoc
+          protoc --version
+          echo "PROTOC=/usr/local/bin/protoc" >> "$GITHUB_ENV"
+
+      - name: Build and package release bundle
+        # Same script contributors run locally, so the bundle's contents and
+        # layout are the same recipe either way. The archive is not
+        # byte-reproducible (tar records mtimes and ownership, gzip stamps a
+        # timestamp), so the published .sha256 attests to this artifact only —
+        # a local rebuild will not reproduce the hash.
+        run: scripts/build-release.sh "${RELEASE_TAG}"
+
+      - name: Publish GitHub Release
+        # Matrix jobs race to create the Release, and a manually-created one
+        # may already exist — so create without assets, tolerating the
+        # duplicate, then attach this platform's bundle.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release create "${RELEASE_TAG}" \
+              --title "Teptron Node ${RELEASE_TAG}" \
+              --generate-notes || true
+          fi
+          gh release upload "${RELEASE_TAG}" \
+            dist/tron-node-*.tar.gz \
+            dist/tron-node-*.tar.gz.sha256 \
+            --clobber
+
+      - name: Stage binaries for the container image
+        if: matrix.docker_arch != ''
+        run: |
+          mkdir -p docker-bins
+          find dist -maxdepth 2 -type f -perm -u+x ! -name '*.sh' -exec cp {} docker-bins/ \;
+          ls -l docker-bins
+
+      - name: Upload container-image binaries
+        if: matrix.docker_arch != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: docker-bins-${{ matrix.docker_arch }}
+          path: docker-bins/
+          if-no-files-found: error
+
+  docker:
+    name: Publish container image
+    needs: release
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Download built binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: docker-bins-*
+          path: docker-ctx
+
+      - name: Assemble build context
+        # download-artifact lands each artifact in a directory named after it;
+        # rename to the amd64/arm64 layout the Dockerfile selects from via
+        # TARGETARCH.
+        run: |
+          mv docker-ctx/docker-bins-amd64 docker-ctx/amd64
+          mv docker-ctx/docker-bins-arm64 docker-ctx/arm64
+          cp config.example.toml docker-ctx/
+          ls -lR docker-ctx
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push image
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          TAGS=(-t "${IMAGE}:${RELEASE_TAG}")
+          # Only the newest version moves `latest`, so a backfill dispatch
+          # for an old tag never retags it. Ask the remote — the local clone
+          # of a tag ref does not carry the full tag list.
+          NEWEST="$(git ls-remote --tags origin 'refs/tags/v*' \
+            | awk '{print $2}' \
+            | sed -e 's#^refs/tags/##' -e 's#\^{}$##' \
+            | sort -uV | tail -1)"
+          if [ "${RELEASE_TAG}" = "${NEWEST}" ]; then
+            TAGS+=(-t "${IMAGE}:latest")
+          fi
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            "${TAGS[@]}" \
+            -f Dockerfile \
+            --push \
+            docker-ctx

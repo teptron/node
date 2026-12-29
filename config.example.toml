@@ -1,0 +1,381 @@
+# Teptron Node: every key of the config with its default value.
+#
+#   tron-node start --config config.toml
+#
+# Copy only what you change; a key that is left out has the value written here.
+# Flags of the command line (--data-dir, --peer, --rpc-port ...) are stronger than
+# this file. An unknown key is ignored, so check the spelling; [limits], [assist],
+# [uplink] and [storage.tidesdb] refuse it. What stands behind the keys and how to
+# carry over a config.conf of java-tron: docs/configuration.md.
+#
+# The interfaces listen on 127.0.0.1. They have no authentication and take
+# transactions for broadcasting: put a proxy or a firewall in front before opening
+# them to others.
+
+# The network to follow: "mainnet" or "nile".
+chain = "mainnet"
+
+# Everything the node writes lies here; the database is in <data_dir>/database/.
+data_dir = "./tron-data"
+
+# A node started from a Lite snapshot has no old blocks and refuses the calls that
+# ask for them, as java-tron does. true: answer with what there is.
+open_history_query_when_lite_fn = false
+
+
+# ----------------------------------------------------------------- the interfaces
+
+# /wallet/*, /walletsolidity/* and /v1/*. java-tron's own port plus one; java-tron
+# uses 8091 for /walletsolidity, so change it if both run on one machine.
+[http]
+host = "127.0.0.1"
+port = 8091
+disabled = false
+
+# Wallet, WalletSolidity and, if it is on, the stream of blocks.
+[grpc]
+host = "127.0.0.1"
+port = 50052
+disabled = false
+
+# JSON-RPC, as Ethereum's.
+[rpc]
+host = "127.0.0.1"
+port = 8546
+disabled = false
+# The answer to eth_chainId and net_version: the last four bytes of the genesis block's
+# id. With chain = "nile" it is Nile's, 3448148188.
+chain_id = 728126428
+# The most Energy one eth_call or eth_estimateGas may use.
+eth_call_gas_cap = 50000000
+
+# Prometheus, GET /metrics.
+[metrics]
+host = "127.0.0.1"
+port = 9091
+disabled = false
+
+[rate_limiter]
+# Requests a second to all interfaces together, and from one address; 0 = no limit.
+global_qps = 50000
+global_ip_qps = 10000
+
+# Messages a second taken from one peer.
+[rate_limiter.p2p]
+sync_block_chain = 3.0
+fetch_inv_data = 3.0
+disconnect = 1.0
+
+# Limits of single calls. component: the end of the path or java-tron's name
+# (GetAccountServlet), "jsonrpc" for JSON-RPC, "protocol.Wallet/GetAccount" for gRPC.
+# strategy and params:
+#   QpsRateLimiterAdapter       qps=N                       all callers together
+#   IPQPSRateLimiterAdapter     qps=N                       one address
+#   CIDRQPSRateLimiterAdapter   qps=N,prefix4=24,prefix6=48 one subnet
+#   GlobalPreemptibleAdapter    permit=N                    calls at the same time
+# Beyond the limit: HTTP 429, gRPC RESOURCE_EXHAUSTED.
+#
+# [[rate_limiter.http]]
+# component = "getaccount"
+# strategy = "IPQPSRateLimiterAdapter"
+# params = "qps=10"
+#
+# [[rate_limiter.rpc]]
+# component = "protocol.Wallet/GetAccount"
+# strategy = "QpsRateLimiterAdapter"
+# params = "qps=100"
+
+
+# --------------------------------------------------------------------- the network
+
+[p2p]
+# Nodes to connect to first, "HOST:PORT". Empty is fine: mainnet's nodes are found by
+# the list below, and Nile's own five are built in.
+peers = []
+
+# Finding nodes: by the list that the network publishes in DNS (mainnet's; Nile has
+# none), and from node to node over UDP. To talk to your own `peers` only, turn all
+# three off: discover_tree_urls = [], discover_enable, node_discovery_persist.
+discover_tree_urls = [
+  "tree://AKMQMNAJJBL73LXWPXDI4I5ZWWIZ4AWO34DWQ636QOBBXNFXH3LQS@main.trondisco.net",
+]
+discover_tree_query_timeout_ms = 5000
+discover_enable = true
+discover_bootstrap_ms = 5000
+# Found nodes are kept in the database for the next start.
+node_discovery_persist = true
+node_discovery_persist_interval_ms = 60000
+
+# Let other nodes connect to this one, on listen_host:advertise_port. false if they
+# cannot reach it anyway.
+listen = true
+listen_host = "0.0.0.0"
+# Told to other nodes even without `listen`; must not be 0.
+advertise_port = 18889
+# The public IPv4 address told to other nodes. Not set: 127.0.0.1, which promises
+# nothing and is accepted.
+# advertise_host = "203.0.113.7"
+
+# Connections at the same time.
+max_peers = 60
+
+# When catching up, blocks are fetched from several nodes; not more than this many
+# are asked of one node at a time (16..100).
+multi_peer_fetch = true
+sync_fetch_inflight_per_peer = 64
+# How long to wait for one new block before asking another node (100..1000).
+fetch_block_timeout_ms = 200
+
+# Progress in the log; 0 = none. While catching up about every 5 seconds, then every 30.
+progress_log_interval = 100
+
+# For block producers: nodes that get a produced block whole and at once.
+fast_forward_nodes = []
+
+# true: no network at all, only the interfaces over the data that is there.
+disabled = false
+
+[mempool]
+# Pending transactions kept, and for how long. Transactions sent to this node itself
+# have a place beyond what other nodes may fill.
+max_transaction_pending_size = 2000
+pending_transaction_timeout_ms = 60000
+
+
+# -------------------------------------------------------------------- the database
+
+[storage]
+# "rocksdb" or "tidesdb"; the data directory has to be of the same engine.
+backend = "rocksdb"
+# For each of about 40 stores: memory for writes, and files kept open. The memory of
+# all of them together is bounded by [limits] rocksdb_write_buffer_budget_mb.
+write_buffer_size_mb = 64
+max_open_files = 1024
+# Memory for reads, shared by all stores. More of it helps while catching up.
+block_cache_mb = 1024
+# Compact everything at every start: long, and useful only after old blocks were
+# deleted by hand.
+compact_on_start = false
+
+# For each store, with backend = "tidesdb".
+[storage.tidesdb]
+write_buffer_size_mb = 64
+block_cache_mb = 8
+max_open_sstables = 8192
+flush_threads = 1
+compaction_threads = 1
+compression = "none"            # none, snappy, lz4, zstd
+bloom_fpr = 0.01
+wal_sync = "buffered"           # buffered, full, interval
+wal_sync_interval_ms = 1000
+
+# Threads and memory of the process. Plain numbers: they do not follow the number of
+# cores or the size of memory, and variables such as MALLOC_ARENA_MAX,
+# TOKIO_WORKER_THREADS and RAYON_NUM_THREADS are not read.
+[limits]
+exec_threads = 4                        # executing transactions, checking signatures
+tokio_worker_threads = 4                # network and interfaces
+tokio_max_blocking_threads = 64         # half for answers of the interfaces, half for the node
+rocksdb_compaction_threads = 4
+rocksdb_flush_threads = 2
+rocksdb_write_buffer_budget_mb = 2048   # memory for writes, all stores together
+index_decode_threads = 2                # account history
+malloc_arena_max = 2                    # the system's allocator, used by RocksDB
+
+
+# ------------------------------------------------------------- executing contracts
+
+[vm]
+# Answer triggerconstantcontract, over HTTP and gRPC. eth_call works without it. Names
+# and decimals of tokens in the account history are read this way too.
+support_constant = false
+# The most Energy of one such call (at least 3000000) and its time; 0 = no limit.
+max_energy_limit_for_constant = 100000000
+constant_call_timeout_ms = 0
+# Answer estimateenergy (needs support_constant); attempts of its search, 0..10.
+estimate_energy = false
+estimate_energy_max_retry = 3
+
+# Keep internal transactions, and among them those of staking, delegation and voting.
+save_internal_tx = false
+save_featured_internal_tx = false
+# Keep a trace of every operation of every contract. Very large.
+vm_trace = false
+
+# While catching up: independent transactions of a block at the same time, and the
+# writing of a block beside the execution of the next. The result is the same.
+parallel_exec = true
+pipelined_apply = true
+
+
+# ------------------------------------------- account history, archive, block stream
+
+# Account history in TronGrid's format, /v1/accounts/... See docs/api.md.
+[index]
+enable = false
+# "native": TRX, TRC-10 and account operations. "trc20": also transfers of TRC-20 and
+# TRC-721 tokens and internal transactions. "all": also every event of every contract.
+scope = "trc20"
+# Single parts, stronger than `scope`:
+# capture_native = true
+# capture_trc20 = true
+# capture_trc721 = true
+# capture_internal = true
+# capture_logs = false
+# Also list a transaction under the contract it called. The largest part by far.
+capture_callee_contract = false
+# The changes of every block, for the two sections below; they switch it on themselves.
+capture_state_deltas = false
+# "head": at once, and corrected when a block is taken back. "solidified": final
+# blocks only, about a minute later.
+stream = "head"
+
+# History of the blocks that were there before is made in the background.
+[index.backfill]
+order = "head_first"            # or "floor_first"
+window_blocks = 1024
+window_tx_budget = 20000
+fsync_barrier_windows = 16
+# Not below this block; 0 = from the first there is. A change builds the history anew.
+start_height = 0
+
+# State in the past, /v1/archive/... See docs/state-archive.md.
+[index.archive]
+enabled = false
+# "rolling": only the last retain_blocks. "full": everything since it was switched on.
+mode = "rolling"
+retain_blocks = 2592000         # 90 days
+
+# The hash of the state, /v1/commitment/... See docs/state-root.md.
+[index.commitment]
+enabled = false
+
+# The stream of blocks over gRPC. See docs/firehose.md. Needs [index] enable = true.
+[index.firehose]
+enable = false
+# Kept on disk for readers; not used when the section below is on.
+retain_mb = 32768
+
+# Keep only the last blocks. See docs/block-history.md. Needs the stream of blocks.
+[index.firehose.history]
+enable = false
+retain_blocks = 100000          # at least 65536
+undo_retain_blocks = 10000
+batch_blocks = 1000
+status_port = 28092
+
+
+# --------------------------------------------------------------------- simulation
+
+# Forks in memory. See docs/simulation.md.
+[sim]
+enabled = false
+max_forks = 8
+fork_ttl_secs = 3600
+max_overlay_keys = 1000000
+max_calls_per_bundle = 256
+max_blocks_per_bundle = 64
+energy_cap = 50000000
+max_state_override_slots = 10000
+max_struct_logs = 100000
+max_struct_log_bytes = 134217728
+max_call_frames = 100000
+call_timeout_ms = 0
+
+
+# ------------------------------------------------ several nodes, a node behind NAT
+
+# Nodes of one owner help each other. See docs/cluster.md.
+# [assist]
+# enable = true
+# trusted_cluster = true
+# node_id = "node-a"
+# listen = "0.0.0.0:51054"
+# certificate_file = "/etc/tron/cluster/node-a.pem"
+# private_key_file = "/etc/tron/cluster/node-a.key"
+# client_ca_file = "/etc/tron/cluster/ca.pem"
+# automatic = true
+# enter_after_blocks = 3
+# enter_after_checks = 3
+# cooldown_seconds = 30
+# retain_blocks = 10000
+# compression = "low"
+#
+# [[assist.peers]]
+# id = "node-b"
+# certificate_sha256 = "64 hex digits"
+# endpoint = "https://node-b.example:51054"
+# tls_domain = "node-b.example"
+# server_ca_file = "/etc/tron/cluster/ca.pem"
+
+# The node connects to its reader itself. See docs/uplink.md.
+# [uplink]
+# server = "reader.example:7443"
+# server_cert_file = "/etc/tron/uplink/reader.pem"
+# cert_file = "/etc/tron/uplink/node.pem"
+# key_file = "/etc/tron/uplink/node.key"
+# services = { http = "127.0.0.1:8091", grpc = "127.0.0.1:50052" }
+
+
+# ------------------------------------------------------------------------- events
+
+# java-tron's event subscription, to Kafka. path is the plugin's name; java-tron's
+# plugin-kafka-1.0.0 is understood too.
+# [event]
+# enable = true
+# path = "kafka"
+# server = "127.0.0.1:9092"
+# send_queue_length = 1000      # events beyond it are dropped
+# topics = [
+#   { trigger_name = "block",         enable = true, topic = "block" },
+#   { trigger_name = "transaction",   enable = true, topic = "transaction" },
+#   { trigger_name = "contractevent", enable = true, topic = "contractevent" },
+#   { trigger_name = "contractlog",   enable = true, topic = "contractlog" },
+#   { trigger_name = "solidity",      enable = true, topic = "solidity" },
+# ]
+# [event.filter]
+# from_block = ""
+# to_block = ""
+# contract_addresses = []
+# contract_topics = []
+
+
+# --------------------------------------------------------------- producing blocks
+
+# The key by one of three ways: a variable, a keystore of java-tron, or key_hex here
+# (only for tests).
+# [witness]
+# key_env = "TRON_WITNESS_KEY"
+# # keystore = "/etc/tron/witness.json"
+# # keystore_password_env = "TRON_KEYSTORE_PASSWORD"
+# max_txs_per_block = 1000
+
+# Several machines with one key: only the one with the highest priority produces.
+# [node_backup]
+# port = 10001
+# priority = 8
+# keep_alive_interval = 3000
+# members = ["10.0.0.2", "10.0.0.3"]    # the other machines
+
+
+# ----------------------------------------------------------------------- ERC-4337
+
+# The node as a bundler of user operations. See docs/api.md.
+# [bundler]
+# enable = true
+# entry_points = ["0x0000000071727De22E5E9d8BAf0edAc6f37da032"]
+# key_env = "TRON_BUNDLER_KEY"          # or keystore / key_hex, as in [witness]
+# # beneficiary = "T..."                # who gets the fees; the key's own address
+# # fee_limit_sun = 1000000000          # for one bundle
+# # bundling_mode = "auto"              # or "manual"
+# # bundle_interval_ms = 2000
+# # max_bundle_size = 50
+# # enforce_validation_rules = true     # ERC-7562
+
+
+# ------------------------------------------------------------- read, but not used
+
+# These keys of java-tron are accepted so that a config can be carried over; the node
+# does nothing with them: [vm] lru_cache_size, min_time_ratio, max_time_ratio,
+# long_running_time, save_cancel_all_unfreeze_v2_details; [storage.db_settings];
+# [storage.tx_cache].

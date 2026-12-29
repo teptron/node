@@ -1,0 +1,49 @@
+name: Test Suite
+
+on:
+  # Branches only: a bare `push:` also fires on tag pushes and would run the
+  # suite twice over the same commit.
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  test:
+    name: Run test suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler clang libclang-dev llvm-dev
+
+      - name: Workspace
+        run: cargo test --workspace --release --locked
+
+      # The feature changes the protocol's constants for the whole build, so it
+      # is a run of its own.
+      - name: Private network
+        run: cargo test --release --locked -p tron-node -p tron-chainbase --features tron-node/private-network
+
+      # A workspace of its own; the examples of its README are tests too.
+      - name: memnode
+        run: cargo test --release --locked --manifest-path memnode/Cargo.toml
