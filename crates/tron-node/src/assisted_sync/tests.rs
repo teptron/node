@@ -3340,6 +3340,248 @@ fn independent_noop_captures_reenter_with_checked_logical_anchor() {
     );
 }
 
+/// Two members that executed the same blocks and recorded one of the rows differently, so that their
+/// records are the same writes under other digests. The donor is one block ahead.
+fn two_with_records_of_their_own(donor: &Path, receiver: &Path, cfg: &AssistConfig) -> [Arc<AssistRuntime>; 2] {
+    let [donor, receiver] = [donor, receiver].map(|path| rig(path, cfg.clone()));
+    for r in [&donor, &receiver] {
+        r.switch_mode(true).unwrap();
+    }
+    for _ in 1..=2 {
+        let here = bundle(&receiver);
+        let mut there = bundle(&donor);
+        there.deltas.push(Delta { store: UndoStoreId::Code as u32, key: b"cached-read".to_vec(), before: None, after: None });
+        there.deltas.sort_by(|a, b| (a.store, &a.key).cmp(&(b.store, &b.key)));
+        there.before_digest = journal::before_digest_of(&there);
+        there.digest = journal::block_digest(&there);
+        assert_ne!(here.digest, there.digest);
+        receiver.import(&here).unwrap();
+        donor.import(&there).unwrap();
+    }
+    donor.import(&bundle(&donor)).unwrap();
+    [donor, receiver]
+}
+
+/// A start makes a new cursor at the last block if there is none, and a way back leaves one without a
+/// digest. Neither says that a partner gave the block: the node's own record of it is what it goes on from.
+#[test]
+fn a_cursor_without_a_digest_does_not_hide_the_record_of_the_last_block() {
+    for new in [true, false] {
+        let [a, b] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [donor, before] = two_with_records_of_their_own(a.path(), b.path(), &cluster_config());
+        let cursor = b.path().join("assisted-sync/receiver.json");
+        if new {
+            fs::remove_file(&cursor).unwrap();
+        } else {
+            let mut left = before.cursor.lock().unwrap();
+            left.digest = Vec::new();
+            left.assisted = false;
+            before.persist_cursor(&left).unwrap();
+        }
+        let receiver = started_again(&before.stores, b.path(), cluster_config(), &b.path().join("next"));
+        assert_eq!(receiver.head().unwrap().0, 2);
+        receiver.switch_mode(true).unwrap();
+
+        let fetch = receiver.fetch_cursor().unwrap();
+        assert!(!fetch.after_semantic_digest.is_empty(), "new cursor: {new}");
+        let third = donor.export_next(&fetch).unwrap().unwrap();
+        receiver.import_with_anchor(&third, Some(&fetch.after_semantic_digest)).unwrap();
+        // The next one follows the donor's, and a start after it finds everything in order.
+        donor.import(&bundle(&donor)).unwrap();
+        let fourth = donor.export_next(&receiver.fetch_cursor().unwrap()).unwrap().unwrap();
+        receiver.import(&fourth).unwrap();
+        let next = started_again(&receiver.stores, b.path(), cluster_config(), &b.path().join("last"));
+        assert_eq!((next.head().unwrap().0, next.has_pending_import()), (4, false));
+    }
+}
+
+/// A partner's block that this node's records do not lead to, or that they have with other writes, also
+/// where the last block is proven to be the partner's. It is refused before anything of it is written
+/// down, or every start would try to end it: the node goes on by itself.
+#[test]
+fn a_block_that_does_not_fit_the_records_is_refused_and_the_node_goes_on() {
+    #[derive(Debug, PartialEq)]
+    enum Case {
+        AnotherParent,
+        OtherWrites,
+        OtherWritesProven,
+        OtherWritesProvenAndBound,
+    }
+    use Case::*;
+    for case in [AnotherParent, OtherWrites, OtherWritesProven, OtherWritesProvenAndBound] {
+        let [a, b] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [donor, receiver] = two_with_records_of_their_own(a.path(), b.path(), &cluster_config());
+        let mut block = donor.export_next(&fetch_after_head(&receiver)).unwrap().unwrap();
+        let (_, last) = receiver.head().unwrap();
+        let mut proof = None;
+        {
+            let mut journal = receiver.journal.lock().unwrap();
+            if case == OtherWritesProvenAndBound {
+                journal.bind_parent(2, &last, &[5; 32]).unwrap();
+            }
+            if case == OtherWrites {
+                block.previous_digest = journal.parent_digest(3, &last).unwrap();
+                block.digest = journal::block_digest(&block);
+            } else if case != AnotherParent {
+                proof = Some(journal::semantic_digest(&journal.read(2, &last).unwrap().unwrap()).unwrap());
+            }
+            if case != AnotherParent {
+                drop(journal);
+                let mut recorded = bundle(&receiver);
+                recorded.deltas.iter_mut().find(|delta| delta.key == b"sample").unwrap().after = Some(vec![9]);
+                recorded.digest = journal::block_digest(&recorded);
+                journal = receiver.journal.lock().unwrap();
+                journal.stage(&recorded, false).unwrap();
+            }
+        }
+        let bindings = || match fs::read_dir(b.path().join("assisted-sync/anchors")) {
+            Ok(dir) => dir.map(|item| item.unwrap().path()).map(|path| (path.clone(), fs::read(path).unwrap())).collect(),
+            Err(_) => Vec::new(),
+        };
+        let before = bindings();
+        assert_eq!(before.len(), (case == OtherWritesProvenAndBound) as usize);
+
+        let refused = receiver.import_with_anchor(&block, proof.as_deref()).unwrap_err();
+        let why = if case == AnotherParent { "parent checksum differs" } else { "different write-set" };
+        assert!(refused.contains(why), "{case:?}: {refused}");
+        assert_eq!(receiver.head().unwrap().0, 2, "{case:?}");
+        assert!(!receiver.has_pending_import() && !receiver.leadership.is_halted(), "{case:?}");
+        assert!(bindings() == before, "{case:?}: the last block is bound to a digest of a refused block");
+        // It executes blocks itself, and does not ask at once for the same block again.
+        let behind = wire::Status { head: 9, solid: 9, head_id: vec![7; 32], solid_id: vec![7; 32], ..Default::default() };
+        assert!(!receiver.is_assisted() && !receiver.observe_status(&behind).unwrap(), "{case:?}");
+        let next = started_again(&receiver.stores, b.path(), cluster_config(), &b.path().join("next"));
+        assert_eq!(next.head().unwrap().0, 2, "{case:?}");
+    }
+}
+
+/// The next block was executed here once and not kept, and the node stopped when it had bound its last block to
+/// the partner's digest and had not yet written the partner's block down. It executes that block itself then,
+/// and records it under the new digest.
+#[test]
+fn a_block_is_recorded_anew_when_the_one_before_it_has_got_a_partners_digest() {
+    let [a, b] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let [donor, before] = two_with_records_of_their_own(a.path(), b.path(), &cluster_config());
+    let own = bundle(&before);
+    let (_, last) = before.head().unwrap();
+    let given = donor.journal.lock().unwrap().read(2, &last).unwrap().unwrap().digest;
+    {
+        let mut journal = before.journal.lock().unwrap();
+        journal.stage(&own, false).unwrap();
+        journal.bind_parent(2, &last, &given).unwrap();
+    }
+    let next = started_again(&before.stores, b.path(), cluster_config(), &b.path().join("next"));
+    let anew = bundle(&next);
+    assert_eq!((&anew.previous_digest, &anew.block_id), (&given, &own.block_id));
+    assert_ne!(own.previous_digest, given);
+    let mut journal = next.journal.lock().unwrap();
+    journal.stage(&anew, false).unwrap();
+    assert_eq!(journal.read(3, &own.block_id).unwrap(), Some(anew));
+    // The record of before is kept.
+    let kept = format!("{:020}.{}.{}.prior.pb", 3, hex::encode(&own.block_id), hex::encode(&own.digest));
+    let kept = fs::read(next.root.join("blocks").join(kept)).unwrap();
+    assert_eq!(journal::unpack(&kept, next.config.max_block_bytes).unwrap(), own);
+}
+
+/// The journal of an acknowledged mode is full. A block for which there is no room is refused before the last
+/// block is bound to the partner's digest and before anything is written; the last byte may be used.
+#[test]
+fn a_block_without_room_in_the_journal_is_refused_before_anything_is_written() {
+    for short in [0, 1] {
+        let [a, b] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let mut cfg = config();
+        cfg.max_block_bytes = 1024;
+        let [donor, before] = two_with_records_of_their_own(a.path(), b.path(), &cfg);
+        let mut cursor = before.cursor.lock().unwrap();
+        cursor.digest = Vec::new();
+        before.persist_cursor(&cursor).unwrap();
+        drop(cursor);
+        let third = donor.export_next(&fetch_after_head(&before)).unwrap().unwrap();
+        let record = journal::pack(&before.with_local_preimages(&third).unwrap(), cfg.compression).unwrap();
+        let used: u64 = fs::read_dir(before.root.join("blocks")).unwrap().map(|item| item.unwrap().metadata().unwrap().len()).sum();
+        cfg.max_journal_bytes = used + record.len() as u64 - short;
+        cfg.validate().unwrap();
+
+        let receiver = started_again(&before.stores, b.path(), cfg.clone(), &b.path().join("next"));
+        receiver.switch_mode(true).unwrap();
+        let proof = receiver.fetch_cursor().unwrap().after_semantic_digest;
+        let files = || {
+            ["blocks", "anchors"].map(|dir| match fs::read_dir(receiver.root.join(dir)) {
+                Ok(dir) => dir.map(|item| item.unwrap().path()).map(|path| (path.clone(), fs::read(path).unwrap())).collect(),
+                Err(_) => std::collections::BTreeMap::new(),
+            })
+        };
+        let left = files();
+        let taken = receiver.import_with_anchor(&third, Some(&proof));
+        if short == 0 {
+            taken.unwrap();
+        } else {
+            assert!(taken.unwrap_err().contains("budget exhausted"));
+            assert!(files() == left);
+        }
+        assert!(!receiver.has_pending_import() && !receiver.leadership.is_halted());
+        let next = started_again(&receiver.stores, b.path(), cfg, &b.path().join("last"));
+        assert_eq!(next.head().unwrap().0, if short == 0 { 3 } else { 2 });
+    }
+}
+
+/// The settings bound the block with the values it replaces, not its file, which is longer when nothing is
+/// packed. A block of just that size is taken, its files can be read again, also by a start that has to end the
+/// import. One of a byte more is refused before it is written down, though it came without those values.
+#[test]
+fn the_largest_block_can_be_read_again_and_a_larger_one_is_not_written_down() {
+    let whole = {
+        let temp = tempfile::tempdir().unwrap();
+        let mut whole = bundle(&rig(temp.path(), cluster_config()));
+        whole.deltas.push(Delta { store: UndoStoreId::Code as u32, key: b"large".to_vec(), before: None, after: Some(vec![7; 2000]) });
+        whole.deltas.sort_by(|a, b| (a.store, &a.key).cmp(&(b.store, &b.key)));
+        whole.before_digest = journal::before_digest_of(&whole);
+        whole.digest = journal::block_digest(&whole);
+        whole
+    };
+    let sent = journal::bare(&whole);
+    let largest = whole.encoded_len();
+    assert!(sent.encoded_len() < largest);
+    for keeps in [true, false] {
+        let mut cfg = cluster_config();
+        cfg.compression = Compression::None;
+        cfg.max_block_bytes = largest;
+        if !keeps {
+            cfg.retain_blocks = 0;
+        }
+        cfg.validate().unwrap();
+        let file = journal::pack(&whole, cfg.compression).unwrap();
+        assert!(file.len() > largest);
+
+        let temp = tempfile::tempdir().unwrap();
+        let r = rig(temp.path(), cfg.clone());
+        r.switch_mode(true).unwrap();
+        r.import(&sent).unwrap();
+        assert_eq!(r.head().unwrap().0, 1);
+        if keeps {
+            assert_eq!(r.journal.lock().unwrap().read(1, &whole.block_id).unwrap(), Some(whole.clone()));
+        }
+        assert_eq!(started_again(&r.stores, temp.path(), cfg.clone(), &temp.path().join("next")).head().unwrap().0, 1);
+
+        let temp = tempfile::tempdir().unwrap();
+        let r = rig(temp.path(), cfg.clone());
+        r.switch_mode(true).unwrap();
+        journal::atomic_write(&r.root.join("incoming.pb"), &file).unwrap();
+        assert!(before_the_repair(&cfg, temp.path(), &r.stores).unwrap().is_some());
+        let next = started_again(&r.stores, temp.path(), cfg.clone(), &temp.path().join("next"));
+        assert_eq!((next.head().unwrap().0, next.has_pending_import()), (1, false));
+
+        cfg.max_block_bytes = largest - 1;
+        let temp = tempfile::tempdir().unwrap();
+        let r = rig(temp.path(), cfg.clone());
+        r.switch_mode(true).unwrap();
+        assert!(r.import(&sent).unwrap_err().contains("exceeds limit"), "keeps records: {keeps}");
+        assert_eq!(r.head().unwrap().0, 0);
+        assert!(!r.has_pending_import() && !r.leadership.is_halted() && !r.is_assisted());
+        assert_eq!(started_again(&r.stores, temp.path(), cfg, &temp.path().join("next")).head().unwrap().0, 0);
+    }
+}
+
 /// The results of blocks, on a disk that is full when told so, for one write.
 struct FullOnce(MemBackend, AtomicBool);
 

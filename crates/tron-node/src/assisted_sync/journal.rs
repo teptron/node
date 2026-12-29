@@ -225,6 +225,12 @@ pub fn pack(block: &BlockBundle, compression: Compression) -> Result<Vec<u8>> {
         .map_err(|e| format!("journal pack: {e}"))
 }
 
+/// How long the file of a block may be that is itself not larger than `max_block_bytes`: it has a head, and
+/// packing makes bytes longer that cannot be packed. What was written by that bound can be read again.
+pub fn longest_file(max_block_bytes: usize) -> usize {
+    max_block_bytes + max_block_bytes / 8 + 1024
+}
+
 pub fn unpack(bytes: &[u8], max: usize) -> Result<BlockBundle> {
     let body = bytes
         .strip_prefix(PACKED.as_slice())
@@ -450,6 +456,18 @@ pub struct Journal {
     pub reset: bool,
 }
 
+/// What [`Journal::stage`] has to do for a block that fits.
+pub enum Fit {
+    /// Its record is there and stays.
+    Recorded,
+    Write {
+        /// The digest of the record of this node that it replaces.
+        replaces: Option<Vec<u8>>,
+        /// The first block above a snapshot: the snapshot gets the digest that the block names.
+        binds_the_anchor: bool,
+    },
+}
+
 impl Journal {
     pub fn open(
         root: PathBuf,
@@ -636,7 +654,7 @@ impl Journal {
         let path = self.block_path(height, id);
         match fs::read(&path) {
             Ok(bytes) => {
-                if bytes.len() > self.config.max_block_bytes {
+                if bytes.len() > longest_file(self.config.max_block_bytes) {
                     return Err("oversized journal record".into());
                 }
                 let block = unpack(&bytes, self.config.max_block_bytes)?;
@@ -659,7 +677,9 @@ impl Journal {
         }
     }
 
-    pub fn stage(&mut self, block: &BlockBundle, imported: bool) -> Result<()> {
+    /// Whether the block goes on from the records. Writes nothing. `bound` is the digest that the
+    /// block before is about to get ([`Self::bind_parent`]); without it that block has its own.
+    pub fn fits(&self, block: &BlockBundle, imported: bool, bound: Option<&[u8]>) -> Result<Fit> {
         if !block.preimages {
             return Err("write journal record requires the block's prior values".into());
         }
@@ -672,30 +692,68 @@ impl Journal {
         if block.height < self.meta.floor {
             return Err("write journal record is below retained floor".into());
         }
+        let mut replaces = None;
         if let Some(old) = self.read(block.height, &block.block_id)? {
             if old.digest == block.digest {
-                return Ok(());
+                return Ok(Fit::Recorded);
             }
             if semantic_digest(&old)? != semantic_digest(block)? {
                 return Err("different write-set for the same block ID".into());
             }
-            if !imported {
+            if !imported && old.previous_digest == block.previous_digest {
                 // The block is executed here once more: it was not committed the first
                 // time, or has left the chain and comes back. Rows written as they
                 // were are captured or not as the caches stand. The first record
                 // stays, for those of the blocks after it carry its digest.
-                if old.previous_digest != block.previous_digest {
-                    return Err("write journal parent checksum differs".into());
-                }
-                return Ok(());
+                return Ok(Fit::Recorded);
             }
+            // The block comes from a partner, or the one before it has got a partner's digest since.
+            replaces = Some(old.digest);
+        }
+        let parent = match bound {
+            Some(digest) => digest.to_vec(),
+            None => self.parent_digest(block.height, &block.parent_id)?,
+        };
+        let binds_the_anchor = parent != block.previous_digest;
+        // A trusted snapshot fixes state at the anchor, but may predate
+        // replication capture. Bind its first authenticated parent digest.
+        if binds_the_anchor
+            && !(imported
+                && block.height == self.meta.anchor_height + 1
+                && self.meta.anchor_digest == vec![0; 32]
+                && block.parent_id == self.meta.anchor_id)
+        {
+            return Err("write journal parent checksum differs".into());
+        }
+        Ok(Fit::Write { replaces, binds_the_anchor })
+    }
+
+    /// Whether a new record of so many bytes may be written.
+    pub fn has_room(&self, bytes: usize) -> Result<()> {
+        // A trusted cluster is bounded by its block window. Blocks that are
+        // received but not yet solidified are outside it and are never refused.
+        if !self.config.trusted_cluster
+            && self.bytes.saturating_add(bytes as u64) > self.config.max_journal_bytes
+        {
+            return Err(
+                "replication journal budget exhausted; refusing an unrecorded commit".into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn stage(&mut self, block: &BlockBundle, imported: bool) -> Result<()> {
+        let Fit::Write { replaces, binds_the_anchor } = self.fits(block, imported, None)? else { return Ok(()) };
+        let bytes = pack(block, self.config.compression)?;
+        self.has_room(bytes.len())?;
+        if let Some(digest) = replaces {
             // Retain the original local receipt before adopting the authenticated donor chain.
-            let old_path = self.block_path(old.height, &old.block_id);
+            let old_path = self.block_path(block.height, &block.block_id);
             let prior = old_path.with_file_name(format!(
                 "{:020}.{}.{}.prior.pb",
-                old.height,
-                hex::encode(&old.block_id),
-                hex::encode(&old.digest)
+                block.height,
+                hex::encode(&block.block_id),
+                hex::encode(&digest)
             ));
             if !prior.exists() {
                 fs::hard_link(&old_path, &prior).map_err(|e| e.to_string())?;
@@ -704,30 +762,9 @@ impl Journal {
                     .map_err(|e| e.to_string())?;
             }
         }
-        let parent = self.parent_digest(block.height, &block.parent_id)?;
-        if parent != block.previous_digest {
-            // A trusted snapshot fixes state at the anchor, but may predate
-            // replication capture. Bind its first authenticated parent digest.
-            if imported
-                && block.height == self.meta.anchor_height + 1
-                && self.meta.anchor_digest == vec![0; 32]
-                && block.parent_id == self.meta.anchor_id
-            {
-                self.meta.anchor_digest = block.previous_digest.clone();
-                self.persist_meta()?;
-            } else {
-                return Err("write journal parent checksum differs".into());
-            }
-        }
-        let bytes = pack(block, self.config.compression)?;
-        // A trusted cluster is bounded by its block window. Blocks that are
-        // received but not yet solidified are outside it and are never refused.
-        if !self.config.trusted_cluster
-            && self.bytes.saturating_add(bytes.len() as u64) > self.config.max_journal_bytes
-        {
-            return Err(
-                "replication journal budget exhausted; refusing an unrecorded commit".into(),
-            );
+        if binds_the_anchor {
+            self.meta.anchor_digest = block.previous_digest.clone();
+            self.persist_meta()?;
         }
         atomic_write(&self.block_path(block.height, &block.block_id), &bytes)?;
         self.bytes += bytes.len() as u64;

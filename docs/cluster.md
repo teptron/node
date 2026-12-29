@@ -135,6 +135,10 @@ yet. A member does not take a block that changes such an account, or the balance
 lost. It executes blocks itself for the same ten minutes, which puts the balance into its
 row, and says so in the log. That is no fault and no critical event.
 
+A member that gives blocks as well keeps a record of every block, and each record names the one
+before it. A block that does not go on from its own records is refused before anything of it is
+written, and the member executes blocks itself for the same ten minutes. The log says so.
+
 A caller gets in only with a certificate that is signed by `client_ca_file` and named by its
 fingerprint in `[[assist.peers]]`.
 

@@ -338,7 +338,10 @@ impl AssistRuntime {
     pub fn fetch_cursor(&self) -> Result<wire::Fetch> {
         let (height, id) = self.head()?;
         let cursor = self.cursor.lock().map_err(|_| "cursor poisoned")?;
-        if cursor.height == height && cursor.block_id == id {
+        // Without a digest it only says where the node was at its first start or after a way back,
+        // and not that the block was taken from a partner.
+        let taken = cursor.digest.len() == 32 && cursor.digest != [0; 32];
+        if taken && cursor.height == height && cursor.block_id == id {
             return Ok(wire::Fetch {
                 after_height: height,
                 after_id: id,
@@ -465,9 +468,9 @@ impl AssistRuntime {
         self.validate_for_a_while();
         report_state_mismatch(height);
     }
-    /// The log refuses what a partner gives, and would again. The chain does not wait for it: the
-    /// node executes blocks itself meanwhile, and for good if the log has ended.
-    fn log_lets(&self, asked: Result<()>) -> Result<()> {
+    /// The log or the records of this node refuse what a partner gives, and would again. The chain
+    /// does not wait for it: the node executes blocks itself meanwhile, and for good if the log has ended.
+    fn or_execute_here(&self, asked: Result<()>) -> Result<()> {
         if let Err(error) = &asked {
             self.validate_for_a_while();
             self.switch_mode(false)?;
@@ -495,7 +498,7 @@ impl AssistRuntime {
         let pending = self.root.join("incoming.pb");
         if journal::present(&pending)? {
             let bytes = fs::read(&pending).map_err(|e| e.to_string())?;
-            if bytes.len() > self.config.max_block_bytes {
+            if bytes.len() > journal::longest_file(self.config.max_block_bytes) {
                 return Err("oversized pending import".into());
             }
             let block = journal::unpack(&bytes, self.config.max_block_bytes)?;
@@ -603,34 +606,54 @@ impl AssistRuntime {
         if head + 1 != block.height || id != block.parent_id {
             return Err("import does not extend the local durable head".into());
         }
-        self.log_lets(self.hook.may_import(block.height, &block.block_id))?;
+        self.or_execute_here(self.hook.may_import(block.height, &block.block_id))?;
         let proven = Self::validate_payload(block)?;
         // The values these writes replace are read from this node's own state:
         // their hash must be the donor's, and they become the undo record.
         let block = &self.with_local_preimages(block)?;
+        let packed = journal::pack(block, self.config.compression)?;
         if !self.config.keeps_journal() {
             // No local records to chain to: consecutive imports are chained
             // through the receiver cursor instead.
-            let cursor = self.cursor.lock().map_err(|_| "cursor poisoned")?;
-            if cursor.height == head
-                && cursor.block_id == id
-                && cursor.digest.len() == 32
-                && cursor.digest != [0; 32]
-                && cursor.digest != block.previous_digest
             {
-                return Err("imported block does not continue the received chain".into());
+                let cursor = self.cursor.lock().map_err(|_| "cursor poisoned")?;
+                if cursor.height == head
+                    && cursor.block_id == id
+                    && cursor.digest.len() == 32
+                    && cursor.digest != [0; 32]
+                    && cursor.digest != block.previous_digest
+                {
+                    return Err("imported block does not continue the received chain".into());
+                }
             }
-        } else if let Some(proof) = proof {
-            let journal = self.journal.lock().map_err(|_| "journal poisoned")?;
-            let local = journal
-                .read(head, &id)?
-                .ok_or("local anchor receipt missing")?;
-            if proof != journal::semantic_digest(&local)? {
-                return Err("local semantic anchor changed before import".into());
+            // It is larger now, by the values it replaces.
+            let whole = journal::verify_block(block, &self.network, &self.profile, self.config.max_block_bytes);
+            self.or_execute_here(whole)?;
+        } else {
+            let bound = proof.map(|_| &block.previous_digest[..]);
+            let fits = {
+                let journal = self.journal.lock().map_err(|_| "journal poisoned")?;
+                if let Some(proof) = proof {
+                    let local = journal
+                        .read(head, &id)?
+                        .ok_or("local anchor receipt missing")?;
+                    if proof != journal::semantic_digest(&local)? {
+                        return Err("local semantic anchor changed before import".into());
+                    }
+                }
+                journal.fits(block, true, bound).and_then(|fit| match fit {
+                    journal::Fit::Recorded => Ok(()),
+                    journal::Fit::Write { .. } => journal.has_room(packed.len()),
+                })
+            };
+            // Written down, a block that does not fit would hold up every start. Nothing is written of
+            // one that is refused, nor is the last block bound to the partner's digest for it.
+            self.or_execute_here(fits)?;
+            if let Some(digest) = bound {
+                self.journal.lock().map_err(|_| "journal poisoned")?.bind_parent(head, &id, digest)?;
             }
-            journal.bind_parent(head, &id, &block.previous_digest)?;
         }
-        self.written_down_first("incoming.pb", &journal::pack(block, self.config.compression)?, || {
+        self.written_down_first("incoming.pb", &packed, || {
             self.apply_prepared(block, Some(proven))
         })?;
         Ok(wire::Ack {
@@ -1120,7 +1143,7 @@ fn unfinished_import(
         return Ok(None);
     }
     let bytes = fs::read(path).map_err(|e| NotRead(format!("it cannot be read: {e}")))?;
-    if bytes.len() > config.max_block_bytes {
+    if bytes.len() > journal::longest_file(config.max_block_bytes) {
         return Err(Wrong("it is larger than max_block_bytes".into()));
     }
     let bundle = journal::unpack(&bytes, config.max_block_bytes).map_err(Wrong)?;
@@ -1529,7 +1552,7 @@ impl AssistRuntime {
         if head == height {
             return Ok(true);
         }
-        self.log_lets(self.hook.may_align(height))?;
+        self.or_execute_here(self.hook.may_align(height))?;
         let mut records = Vec::new();
         for h in ((height + 1)..=head).rev() {
             let bytes = self
